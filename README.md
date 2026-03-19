@@ -58,7 +58,8 @@ Overall Label (Y)：1 (假新聞)
 
 1. CB-LLM 模型訓練好(確定不混淆或走捷徑預測)
 2. 創建好上面最終資料集(要確定圖片有配對到，我記得之前AIGC是id命名和原圖是title命名?)
-3. 跑過最終資料集的文本pipeline(roberta+cb-llm) 以及圖片pipeline(linear+cbm) 得到用於訓練決策層的metadata(csv)(我們可以分別跑自己的部分再將資訊結合起來) -> 訓練決策層 -> 跑測試(test, train)
-4. 架構網站(自動爬蟲、清洗、跑過文本與圖片pipeline得到圖片與文字的資訊，並經由決策層決定分數...+接llm report生成)
-5. 做海報
+------
+4. 跑過最終資料集的文本pipeline(roberta+cb-llm) 以及圖片pipeline(linear+cbm) 得到用於訓練決策層的metadata(csv)(我們可以分別跑自己的部分再將資訊結合起來) -> 訓練決策層 -> 跑測試(test, train)
+5. 架構網站(自動爬蟲、清洗、跑過文本與圖片pipeline得到圖片與文字的資訊，並經由決策層決定分數...+接llm report生成)
+6. 做海報
 
