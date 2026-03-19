@@ -49,7 +49,7 @@ except ImportError:
 # ========================
 # 初始化
 # ========================
-client = OpenAI(api_key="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")
+client = OpenAI(api_key="")
 embed_model = SentenceTransformer('all-MiniLM-L6-v2')
 
 DEVICE = None
