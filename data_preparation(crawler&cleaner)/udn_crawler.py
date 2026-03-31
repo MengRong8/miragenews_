@@ -8,8 +8,8 @@ from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
 
 # Google Custom Search API 參數
-API_KEY = "AIzaSyDkSZuWM1STmwUuj0ko7XZQXah3VlJtSRQ"
-CX = "26c69c2c319fb4ea4"
+API_KEY = ""
+CX = ""
 
 # 抓取時間範圍設定
 start_date = datetime(2020, 1, 1)
