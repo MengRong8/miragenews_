@@ -1,0 +1,59 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: miragenews-backend
+    ports:
+      - "5000:5000"
+    volumes:
+      # 只掛載必要的目錄和檔案
+      - ./backend:/app/backend
+      - ./img_cbm:/app/img_cbm
+      - ./models:/app/models
+      - ./checkpoints/image:/app/checkpoints/image
+      - ./data/class_names.txt:/app/data/class_names.txt:ro
+      - /app/.venv
+      - /app/__pycache__
+      # HuggingFace 模型快取 (15GB BLIP2，避免重新下載)
+      - ${HF_CACHE_DIR:-./.cache/huggingface}:/root/.cache/huggingface
+    environment:
+      - PYTHONUNBUFFERED=1
+      - HF_TOKEN=${HF_TOKEN:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "8.0"
+          memory: 8G
+        reservations:
+          cpus: "4.0"
+          memory: 4G
+    restart: unless-stopped
+    command: python backend/app.py --host 0.0.0.0 --port 5000
+
+  frontend:
+    build:
+      context: ./News-Analysis-Engine
+      dockerfile: artifacts/fake-news-detector/Dockerfile
+    container_name: miragenews-frontend
+    depends_on:
+      - backend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./News-Analysis-Engine:/workspace
+      - /workspace/node_modules
+    environment:
+      - PORT=3000
+      - BASE_PATH=/
+      - VITE_API_URL=http://backend:5000
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 4G
+        reservations:
+          cpus: "2.0"
+          memory: 2G
+    restart: unless-stopped
+    command: pnpm --filter @workspace/fake-news-detector dev
