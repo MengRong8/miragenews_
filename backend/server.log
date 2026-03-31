@@ -1,0 +1,21 @@
+nohup: ignoring input
+INFO:__main__:Initializing models...
+INFO:backend.models:Initializing ModelInference...
+INFO:backend.models:Loading Text AIGC Model on cuda...
+ERROR:backend.models:Failed to load Text AIGC Model: Repo id must be in the form 'repo_name' or 'namespace/repo_name': '/home/meng/miragenews/text_aigc/model/roberta-fake-news-detection-final'. Use `repo_type` argument if needed.
+ERROR:backend.models:Text AIGC Model initialization failed: Repo id must be in the form 'repo_name' or 'namespace/repo_name': '/home/meng/miragenews/text_aigc/model/roberta-fake-news-detection-final'. Use `repo_type` argument if needed.
+INFO:backend.models:Text Intent Model disabled in config
+INFO:backend.models:Loading Image AIGC Model (CBM) on cuda...
+ERROR:backend.models:Failed to load Image AIGC Model: name 'ObjectClassCBMEncoder' is not defined
+ERROR:backend.models:Image AIGC Model initialization failed: name 'ObjectClassCBMEncoder' is not defined
+INFO:backend.models:ModelInference initialized
+INFO:__main__:✓ Model inference initialized
+INFO:backend.fusion:DecisionMaker initialized with method=linear, threshold=0.5
+INFO:__main__:✓ Decision maker initialized
+INFO:__main__:✓ Crawler initialized
+INFO:__main__:All services ready!
+INFO:__main__:Starting server on 0.0.0.0:5000...
+ * Serving Flask app 'app'
+ * Debug mode: off
+Address already in use
+Port 5000 is in use by another program. Either identify and stop that program, or start the server with a different port.
