@@ -16,7 +16,7 @@ services:
       - /app/.venv
       - /app/__pycache__
       # HuggingFace 模型快取 (15GB BLIP2，避免重新下載)
-      - /home/meng/.cache/huggingface:/root/.cache/huggingface
+      - ${HF_CACHE_DIR:-./.cache/huggingface}:/root/.cache/huggingface
     environment:
       - PYTHONUNBUFFERED=1
       - HF_TOKEN=${HF_TOKEN:-}
@@ -46,7 +46,7 @@ services:
     environment:
       - PORT=3000
       - BASE_PATH=/
-      - VITE_API_URL=http://localhost:5000
+      - VITE_API_URL=http://backend:5000
     deploy:
       resources:
         limits:
