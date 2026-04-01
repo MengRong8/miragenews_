@@ -140,6 +140,10 @@ def format_model_score(
         formatted['conceptScores'] = result['concept_scores']
     if 'top_concepts' in result:
         formatted['topConcepts'] = result['top_concepts']
+    if 'cbllm_fake_prob' in result:
+        formatted['cbllm_fake_prob'] = result['cbllm_fake_prob']
+    if 'cbllm_concept_probs' in result:
+        formatted['cbllm_concept_probs'] = result['cbllm_concept_probs']
     if 'debug' in result:
         formatted['debug'] = result['debug']
     

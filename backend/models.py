@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, List
 from PIL import Image
 import torchvision.transforms as transforms
 import logging
@@ -49,6 +49,72 @@ except ImportError:
     Blip2Processor = None
     Blip2ForConditionalGeneration = None
 
+# 嘗試導入 Unsloth（用於 Text Intent CB-LLM）
+try:
+    from unsloth import FastLanguageModel
+    UNSLOTH_AVAILABLE = True
+except ImportError:
+    logger.warning("無法導入 Unsloth，Text Intent 模型將無法使用")
+    UNSLOTH_AVAILABLE = False
+    FastLanguageModel = None
+
+
+DEFAULT_CBM_CONCEPT_MAP = [
+    "情緒化",
+    "new_誇大與聳動",
+    "new_煽動性",
+    "不實",
+    "new_主觀",
+    "極端",
+    "威脅性",
+    "虛假引用",
+    "new_偏頗",
+    "標題黨",
+    "譁眾取寵",
+    "斷章取義",
+    "情緒操控",
+    "權威訴求",
+    "假兩難",
+]
+
+
+def _load_intent_concept_map() -> List[str]:
+    concept_map_path = os.getenv("TEXT_INTENT_CONCEPT_MAP_PATH", "").strip()
+    if concept_map_path and os.path.exists(concept_map_path):
+        try:
+            with open(concept_map_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            if isinstance(payload, list) and payload:
+                return [str(x) for x in payload]
+        except Exception as e:
+            logger.warning(f"Failed to load TEXT_INTENT_CONCEPT_MAP_PATH: {e}")
+    return list(DEFAULT_CBM_CONCEPT_MAP)
+
+
+class NewsCBM(torch.nn.Module):
+    """與 cb_llm_induction/eval.py 一致的 CBM head 封裝。"""
+
+    def __init__(self, backbone, num_concepts: int = 15):
+        super().__init__()
+        self.backbone = backbone
+        self.config = backbone.config
+        self.concept_head = torch.nn.Linear(backbone.config.hidden_size, num_concepts)
+        self.final_head = torch.nn.Linear(num_concepts, 1)
+
+    def forward(self, input_ids, attention_mask=None):
+        outputs = self.backbone.model.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            return_dict=True,
+        )
+        last_hidden_state = outputs.last_hidden_state[:, -1, :]
+
+        concept_logits = self.concept_head(last_hidden_state)
+        concept_logits = torch.clamp(concept_logits, min=-15, max=15)
+        concept_probs = torch.sigmoid(concept_logits)
+        final_logits = self.final_head(concept_probs)
+        return concept_logits, final_logits
+
 
 class TextAIGCModel:
     """
@@ -56,7 +122,7 @@ class TextAIGCModel:
     用於檢測文本是否為 AI 生成
     """
     
-    def __init__(self, model_path: str = "text_aigc/model/roberta-fake-news-detection-final"):
+    def __init__(self, model_path: str = "web_crawling/model/roberta-fake-news-detection-final"):
         """
         Args:
             model_path: RoBERTa 模型路徑
@@ -142,7 +208,7 @@ class TextIntentModel:
     用於檢測文本是否有誘導性（煽動性、情緒化等）
     """
     
-    def __init__(self, model_path: str = "text_intent/checkpoints/final"):
+    def __init__(self, model_path: str = "cb_llm_induction/cbm_checkpoints_V4/cbm_epoch_4.pth"):
         """
         Args:
             model_path: CB-LLM 模型路徑（包含 LoRA adapters）
@@ -154,17 +220,100 @@ class TextIntentModel:
         if not os.path.isabs(model_path):
             model_path = os.path.join(Path(__file__).parent.parent, model_path)
         
+        self.model_name = os.getenv("CBLLM_BASE_MODEL", "unsloth/Qwen3-8B")
+        self.max_seq_length = int(os.getenv("CBLLM_MAX_SEQ_LENGTH", "1536"))
+        self.load_in_4bit = os.getenv("CBLLM_LOAD_IN_4BIT", "true").lower() == "true"
+        self.threshold = float(os.getenv("CBLLM_THRESHOLD", "0.5"))
+        self.top_k = int(os.getenv("CBLLM_TOP_K", "3"))
+        self.concept_names = _load_intent_concept_map()
+        self.tokenizer = None
+        self.model = None
+        self.loaded = False
+
+        if not UNSLOTH_AVAILABLE:
+            logger.warning("Text Intent Model disabled because Unsloth is unavailable")
+            return
+
         try:
-            # TODO: 實際實現需要根據 text_intent 的具體模型結構調整
-            # 這裏暫時使用佔位符
-            logger.warning("Text Intent Model loading is placeholder - needs actual implementation")
-            self.model = None
-            self.loaded = False
-            
-            # 如果模型文件存在，嘗試加載
-            # from unsloth import FastLanguageModel
-            # self.model, self.tokenizer = FastLanguageModel.from_pretrained(...)
-            
+            if not os.path.exists(model_path):
+                raise FileNotFoundError(f"CB-LLM checkpoint not found: {model_path}")
+
+            # 1) 載入 Qwen backbone（與 eval.py 一致）
+            backbone, tokenizer = FastLanguageModel.from_pretrained(
+                model_name=self.model_name,
+                max_seq_length=self.max_seq_length,
+                dtype=torch.bfloat16,
+                load_in_4bit=self.load_in_4bit,
+            )
+
+            tokenizer.padding_side = "left"
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+
+            # 2) 掛載 LoRA adapter 結構（與 eval.py 一致）
+            backbone = FastLanguageModel.get_peft_model(
+                backbone,
+                r=32,
+                target_modules=[
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "o_proj",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                ],
+                lora_alpha=16,
+                lora_dropout=0,
+                bias="none",
+                use_gradient_checkpointing="unsloth",
+                random_state=3407,
+                use_rslora=False,
+                loftq_config=None,
+            )
+
+            # 3) 從 checkpoint 推回概念維度
+            payload = torch.load(model_path, map_location="cpu")
+            if isinstance(payload, dict) and "model_state" in payload:
+                state_dict = payload["model_state"]
+            elif isinstance(payload, dict):
+                state_dict = payload
+            else:
+                raise ValueError("Unsupported CB-LLM checkpoint payload format")
+
+            concept_weight = state_dict.get("concept_head.weight")
+            num_concepts = int(concept_weight.shape[0]) if concept_weight is not None else len(self.concept_names)
+
+            # 若概念數與預設名稱不符，按 eval.py 邏輯對齊
+            if num_concepts > len(self.concept_names):
+                extra = num_concepts - len(self.concept_names)
+                self.concept_names.extend([f"ckpt_extra_concept_{i+1}" for i in range(extra)])
+            elif num_concepts < len(self.concept_names):
+                self.concept_names = self.concept_names[:num_concepts]
+
+            # 4) 建立 CBM 並載入 checkpoint 權重
+            cbm_model = NewsCBM(backbone, num_concepts=num_concepts).to(self.device)
+            if self.device.type == "cuda":
+                cbm_model = cbm_model.to(torch.bfloat16)
+
+            missing, unexpected = cbm_model.load_state_dict(state_dict, strict=False)
+            if missing or unexpected:
+                logger.warning(
+                    "Text Intent checkpoint non-strict load: missing=%d, unexpected=%d",
+                    len(missing),
+                    len(unexpected),
+                )
+
+            cbm_model.eval()
+            self.model = cbm_model
+            self.tokenizer = tokenizer
+            self.loaded = True
+            logger.info(
+                "Text Intent Model loaded successfully (concepts=%d, threshold=%.2f)",
+                len(self.concept_names),
+                self.threshold,
+            )
+
         except Exception as e:
             logger.error(f"Failed to load Text Intent Model: {e}")
             self.model = None
@@ -185,8 +334,6 @@ class TextIntentModel:
                 'detected_patterns': list
             }
         """
-        # TODO: 實際實現
-        # 暫時返回模擬結果
         if not self.loaded:
             logger.warning("Text Intent Model not loaded, returning dummy prediction")
             return {
@@ -195,9 +342,54 @@ class TextIntentModel:
                 'label': 'Neutral',
                 'detected_patterns': []
             }
-        
-        # 實際推理邏輯...
-        pass
+
+        try:
+            inputs = self.tokenizer(
+                text,
+                truncation=True,
+                padding=True,
+                max_length=self.max_seq_length,
+                return_tensors="pt",
+            )
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+            with torch.no_grad():
+                c_logits, f_logits = self.model(
+                    input_ids=inputs["input_ids"],
+                    attention_mask=inputs.get("attention_mask"),
+                )
+
+                concept_probs = torch.sigmoid(c_logits.float())[0]  # [num_concepts]
+                fake_prob = torch.sigmoid(f_logits.float().squeeze(-1))[0].item()
+
+            concept_scores = concept_probs.cpu().tolist()
+            top_k = min(self.top_k, len(concept_scores))
+            top_indices = np.argsort(-np.asarray(concept_scores))[:top_k]
+
+            top_concepts = [
+                {
+                    'rank': i + 1,
+                    'index': int(idx),
+                    'name': self.concept_names[int(idx)],
+                    'score': float(concept_scores[int(idx)]),
+                }
+                for i, idx in enumerate(top_indices)
+            ]
+
+            return {
+                'score': float(fake_prob),
+                'confidence': float(abs(fake_prob - 0.5) * 2),
+                'label': 'Manipulative' if fake_prob > self.threshold else 'Neutral',
+                'detected_patterns': [x['name'] for x in top_concepts],
+                'threshold': float(self.threshold),
+                'cbllm_fake_prob': float(fake_prob),
+                'cbllm_concept_probs': [float(v) for v in concept_scores],
+                'top_concepts': top_concepts,
+            }
+
+        except Exception as e:
+            logger.error(f"Text Intent prediction error: {e}")
+            raise
 
 
 class ImageAIGCModel:

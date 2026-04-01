@@ -5,6 +5,13 @@
 import os
 from pathlib import Path
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
 # 項目根目錄
 PROJECT_ROOT = Path(__file__).parent.parent
 
@@ -12,22 +19,34 @@ PROJECT_ROOT = Path(__file__).parent.parent
 MODEL_PATHS = {
     # Text AIGC Model (RoBERTa)
     'text_aigc': {
-        'path': os.path.join(PROJECT_ROOT, 'text_aigc/model/roberta-fake-news-detection-final'),
-        'enabled': False  # 暫時禁用，模型路徑需要確認
+        'path': os.getenv(
+            'TEXT_AIGC_MODEL_PATH',
+            os.path.join(PROJECT_ROOT, 'web_crawling/model/roberta-fake-news-detection-final')
+        ),
+        'enabled': _env_bool('TEXT_AIGC_ENABLED', True),
     },
     
     # Text Intent Model (CB-LLM)
     'text_intent': {
-        'path': os.path.join(PROJECT_ROOT, 'text_intent/checkpoints/final'),
-        'enabled': False  # 暫時禁用，需要實際實作
+        'path': os.getenv(
+            'TEXT_INTENT_MODEL_PATH',
+            os.path.join(PROJECT_ROOT, 'cb_llm_induction/cbm_checkpoints_V4/cbm_epoch_4.pth')
+        ),
+        'enabled': _env_bool('TEXT_INTENT_ENABLED', True),
     },
     
     # Image AIGC Model (CBM)
     'image_aigc': {
-        'encoder_path': os.path.join(PROJECT_ROOT, 'checkpoints/image/cbm-encoder.pt'),
-        'predictor_path': os.path.join(PROJECT_ROOT, 'checkpoints/image/cbm-predictor.pt'),
-        'threshold': 0.45,
-        'enabled': True
+        'encoder_path': os.getenv(
+            'IMAGE_AIGC_ENCODER_PATH',
+            os.path.join(PROJECT_ROOT, 'checkpoints/image/cbm-encoder.pt')
+        ),
+        'predictor_path': os.getenv(
+            'IMAGE_AIGC_PREDICTOR_PATH',
+            os.path.join(PROJECT_ROOT, 'checkpoints/image/cbm-predictor.pt')
+        ),
+        'threshold': float(os.getenv('IMAGE_AIGC_THRESHOLD', '0.45')),
+        'enabled': _env_bool('IMAGE_AIGC_ENABLED', True),
     }
 }
 
