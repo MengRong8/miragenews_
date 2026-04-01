@@ -70,3 +70,4 @@ build/
 venv/
 env/
 .venv
+.env
