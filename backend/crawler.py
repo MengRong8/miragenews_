@@ -9,6 +9,11 @@ import re
 from urllib.parse import urlparse
 import logging
 
+try:
+    from backend.cleaner import NewsCleaner
+except ModuleNotFoundError:
+    from cleaner import NewsCleaner
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -36,6 +41,7 @@ class NewsCrawler:
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         })
+        self.cleaner = NewsCleaner()
     
     def identify_source(self, url: str) -> Optional[str]:
         """識別新聞來源"""
@@ -78,11 +84,16 @@ class NewsCrawler:
         
         crawler_func = crawlers.get(source, self._generic_crawl)
         result = crawler_func(url)
+        if isinstance(result, dict):
+            result.setdefault('source', source)
         return self._normalize_result(result)
 
     def _normalize_result(self, result: Dict) -> Dict:
         """統一清理輸出，避免沿用舊圖片。"""
-        content = self._clean_text(result.get('content', ''))
+        raw_content = result.get('content', '')
+        source = result.get('source') or self.identify_source(result.get('url', '')) or 'common'
+        content = self.cleaner.clean_text(raw_content, source)
+        title = self._clean_text(result.get('title', ''))
         images = result.get('images', [])
 
         if not isinstance(images, list):
@@ -94,6 +105,7 @@ class NewsCrawler:
         if not content or not images:
             images = []
 
+        result['title'] = title
         result['content'] = content
         result['images'] = images
         return result
@@ -113,11 +125,10 @@ class NewsCrawler:
         """清理文本"""
         if not text:
             return ""
-        # 移除多餘空白
-        text = re.sub(r'\s+', ' ', text)
-        # 移除特殊字符
-        text = re.sub(r'[\r\n\t]+', ' ', text)
-        return text.strip()
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+        lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in text.split('\n')]
+        lines = [ln for ln in lines if ln]
+        return '\n'.join(lines)
     
     def _crawl_ettoday(self, url: str) -> Dict:
         """ETtoday 爬蟲 - 基於原始 ettoday_crawler.py 實現"""
