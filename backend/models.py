@@ -1063,8 +1063,22 @@ class ImageAIGCModel:
                         key=lambda x: -x[1]  # 按分數從高到低排序
                     )
                     verify_desc = "high-score concepts (AI features)"
-                
-                for rank, (idx, score) in enumerate(target_list[:10], 1):  # 取前 10 個
+
+                verified_target_list = [item for item in target_list if item[0] in verified_indices]
+                if verified_target_list:
+                    display_list = verified_target_list[:10]
+                    logger.info(
+                        "Selected verified explainable concepts first: %d/%d available",
+                        len(display_list),
+                        len(verified_target_list),
+                    )
+                else:
+                    display_list = target_list[:10]
+                    logger.info(
+                        "No verified concepts landed in explainable display list; falling back to score-ranked concepts"
+                    )
+
+                for rank, (idx, score) in enumerate(display_list, 1):
                     class_name = self.class_names[idx] if idx < len(self.class_names) else f"concept_{idx}"
                     is_verified = idx in verified_indices
                     top_concepts.append({

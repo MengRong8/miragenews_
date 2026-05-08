@@ -144,6 +144,8 @@ def format_model_score(
         formatted['cbllm_fake_prob'] = result['cbllm_fake_prob']
     if 'cbllm_concept_probs' in result:
         formatted['cbllm_concept_probs'] = result['cbllm_concept_probs']
+    if 'cbllm_concept_names' in result:
+        formatted['cbllm_concept_names'] = result['cbllm_concept_names']
     if 'debug' in result:
         formatted['debug'] = result['debug']
     

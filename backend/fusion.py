@@ -15,10 +15,10 @@ class DecisionFusionLayer(nn.Module):
     """
     線性融合層
     將三個模型的分數融合為最終分數
-    
+
     公式: final_score = w1 * text_aigc + w2 * text_intent + w3 * image_aigc + bias
     """
-    
+
     def __init__(
         self,
         weights: Optional[Dict[str, float]] = None,
@@ -32,7 +32,7 @@ class DecisionFusionLayer(nn.Module):
             learnable: 是否作為可學習參數（用於訓練）
         """
         super().__init__()
-        
+
         # 默認權重（均等）
         if weights is None:
             weights = {
@@ -40,9 +40,9 @@ class DecisionFusionLayer(nn.Module):
                 'text_intent': 0.3,    # CB-LLM 權重
                 'image_aigc': 0.3      # CBM 權重
             }
-        
+
         self.weight_names = ['text_aigc', 'text_intent', 'image_aigc']
-        
+
         if learnable:
             # 可學習參數
             self.weights = nn.Parameter(torch.tensor([
@@ -59,9 +59,9 @@ class DecisionFusionLayer(nn.Module):
                 weights['image_aigc']
             ], dtype=torch.float32))
             self.register_buffer('bias', torch.tensor(bias, dtype=torch.float32))
-        
+
         logger.info(f"DecisionFusionLayer initialized with weights: {weights}, bias: {bias}")
-    
+
     def forward(
         self,
         text_aigc_score: Optional[float],
@@ -70,19 +70,19 @@ class DecisionFusionLayer(nn.Module):
     ) -> torch.Tensor:
         """
         前向傳播
-        
+
         Args:
             text_aigc_score: Text AIGC 分數 (0-1)
             text_intent_score: Text Intent 分數 (0-1)
             image_aigc_score: Image AIGC 分數 (0-1)
-            
+
         Returns:
             final_score: 最終分數 (0-1)
         """
         # 處理缺失值
         scores = []
         active_weights = []
-        
+
         for i, (score, name) in enumerate([
             (text_aigc_score, 'text_aigc'),
             (text_intent_score, 'text_intent'),
@@ -91,26 +91,26 @@ class DecisionFusionLayer(nn.Module):
             if score is not None:
                 scores.append(score)
                 active_weights.append(self.weights[i])
-        
+
         if not scores:
             # 所有模型都失敗了
             return torch.tensor(0.5)  # 返回中立分數
-        
+
         # 轉換為 tensor
         scores_tensor = torch.tensor(scores, dtype=torch.float32)
         weights_tensor = torch.stack(active_weights)
-        
+
         # 歸一化權重
         weights_normalized = weights_tensor / weights_tensor.sum()
-        
+
         # 加權求和
         final_score = (scores_tensor * weights_normalized).sum() + self.bias
-        
+
         # Clamp 到 [0, 1]
         final_score = torch.clamp(final_score, 0.0, 1.0)
-        
+
         return final_score
-    
+
     def get_weights(self) -> Dict[str, float]:
         """獲取當前權重"""
         return {
@@ -124,7 +124,7 @@ class FusionStrategy:
     融合策略類
     提供多種融合方法
     """
-    
+
     @staticmethod
     def linear_fusion(
         scores: Dict[str, Optional[float]],
@@ -132,11 +132,11 @@ class FusionStrategy:
     ) -> float:
         """
         線性加權融合
-        
+
         Args:
             scores: {'text_aigc': 0.8, 'text_intent': 0.6, 'image_aigc': 0.9}
             weights: {'text_aigc': 0.4, 'text_intent': 0.3, 'image_aigc': 0.3}
-            
+
         Returns:
             final_score: float (0-1)
         """
@@ -146,13 +146,13 @@ class FusionStrategy:
                 'text_intent': 0.3,
                 'image_aigc': 0.3
             }
-        
+
         # 過濾有效分數
         valid_scores = {k: v for k, v in scores.items() if v is not None}
-        
+
         if not valid_scores:
             return 0.5  # 默認中立分數
-        
+
         # 歸一化權重（只考慮有效模型）
         total_weight = sum(weights[k] for k in valid_scores.keys() if k in weights)
         normalized_weights = {
@@ -160,16 +160,16 @@ class FusionStrategy:
             for k in valid_scores.keys()
             if k in weights
         }
-        
+
         # 加權求和
         final_score = sum(
             valid_scores[k] * normalized_weights[k]
             for k in valid_scores.keys()
             if k in normalized_weights
         )
-        
+
         return float(np.clip(final_score, 0.0, 1.0))
-    
+
     @staticmethod
     def max_fusion(scores: Dict[str, Optional[float]]) -> float:
         """
@@ -179,7 +179,7 @@ class FusionStrategy:
         if not valid_scores:
             return 0.5
         return float(max(valid_scores))
-    
+
     @staticmethod
     def min_fusion(scores: Dict[str, Optional[float]]) -> float:
         """
@@ -189,7 +189,7 @@ class FusionStrategy:
         if not valid_scores:
             return 0.5
         return float(min(valid_scores))
-    
+
     @staticmethod
     def avg_fusion(scores: Dict[str, Optional[float]]) -> float:
         """
@@ -199,7 +199,7 @@ class FusionStrategy:
         if not valid_scores:
             return 0.5
         return float(np.mean(valid_scores))
-    
+
     @staticmethod
     def voting_fusion(
         scores: Dict[str, Optional[float]],
@@ -207,22 +207,22 @@ class FusionStrategy:
     ) -> float:
         """
         投票融合（多數決策）
-        
+
         Args:
             scores: 各模型分數
             threshold: 判定閾值
-            
+
         Returns:
             1.0 如果多數認為是假新聞，否則 0.0
         """
         valid_scores = [v for v in scores.values() if v is not None]
         if not valid_scores:
             return 0.5
-        
+
         # 統計投票
         fake_votes = sum(1 for score in valid_scores if score > threshold)
         real_votes = len(valid_scores) - fake_votes
-        
+
         if fake_votes > real_votes:
             return 1.0
         elif real_votes > fake_votes:
@@ -236,7 +236,7 @@ class DecisionMaker:
     最終決策器
     整合模型預測結果並生成最終報告
     """
-    
+
     def __init__(
         self,
         fusion_method: str = 'linear',
@@ -257,23 +257,23 @@ class DecisionMaker:
         }
         self.threshold = threshold
         self.strategy = FusionStrategy()
-        
+
         logger.info(f"DecisionMaker initialized with method={fusion_method}, threshold={threshold}")
-    
+
     def make_decision(
         self,
         model_results: Dict[str, Optional[Dict]]
     ) -> Dict:
         """
         做出最終決策
-        
+
         Args:
             model_results: {
                 'text_aigc': {'score': 0.8, 'confidence': 0.9, 'label': 'AIGC'},
                 'text_intent': {'score': 0.6, 'confidence': 0.7, 'label': 'Manipulative'},
                 'image_aigc': {'score': 0.9, 'confidence': 0.85, 'label': 'AI-generated'}
             }
-            
+
         Returns:
             {
                 'final_score': float (0-1),
@@ -291,7 +291,7 @@ class DecisionMaker:
                 scores[model_name] = result['score']
             else:
                 scores[model_name] = None
-        
+
         # 選擇融合方法
         if self.fusion_method == 'linear':
             final_score = self.strategy.linear_fusion(scores, self.weights)
@@ -306,7 +306,7 @@ class DecisionMaker:
         else:
             logger.warning(f"Unknown fusion method: {self.fusion_method}, using 'avg'")
             final_score = self.strategy.avg_fusion(scores)
-        
+
         # 判定標籤
         if final_score > 0.66:
             final_label = "Highly Likely Fake"
@@ -320,13 +320,13 @@ class DecisionMaker:
         else:
             final_label = "Likely Real"
             severity = "minimal"
-        
+
         # 計算置信度
         final_confidence = abs(final_score - 0.5) * 2  # 距離 0.5 越遠，confidence 越高
-        
+
         # 生成報告
         report = self._generate_report(model_results, final_score, final_label, severity)
-        
+
         return {
             'final_score': float(final_score),
             'final_label': final_label,
@@ -335,7 +335,7 @@ class DecisionMaker:
             'individual_scores': scores,
             'report': report
         }
-    
+
     def _generate_report(
         self,
         model_results: Dict[str, Optional[Dict]],
@@ -345,13 +345,13 @@ class DecisionMaker:
     ) -> str:
         """生成分析報告"""
         lines = []
-        
+
         lines.append(f"**Final Verdict: {final_label}**")
         lines.append(f"**Overall Score: {final_score:.2f}** (0=Real, 1=Fake)")
         lines.append("")
         lines.append("### Individual Model Assessments:")
         lines.append("")
-        
+
         # Text AIGC
         if model_results.get('text_aigc'):
             result = model_results['text_aigc']
@@ -360,7 +360,7 @@ class DecisionMaker:
             lines.append(f"   - Label: {result.get('label', 'Unknown')}")
             lines.append(f"   - Confidence: {result.get('confidence', 0):.2f}")
             lines.append("")
-        
+
         # Text Intent
         if model_results.get('text_intent'):
             result = model_results['text_intent']
@@ -369,7 +369,7 @@ class DecisionMaker:
             lines.append(f"   - Label: {result.get('label', 'Unknown')}")
             lines.append(f"   - Confidence: {result.get('confidence', 0):.2f}")
             lines.append("")
-        
+
         # Image AIGC
         if model_results.get('image_aigc'):
             result = model_results['image_aigc']
@@ -378,7 +378,7 @@ class DecisionMaker:
             lines.append(f"   - Label: {result.get('label', 'Unknown')}")
             lines.append(f"   - Confidence: {result.get('confidence', 0):.2f}")
             lines.append("")
-        
+
         # 總結
         lines.append("### Recommendation:")
         if severity == "high":
@@ -389,7 +389,7 @@ class DecisionMaker:
             lines.append("💡 **Low Risk**: Mixed signals. Content appears somewhat credible but warrants fact-checking.")
         else:
             lines.append("✅ **Minimal Risk**: Models indicate content is likely authentic.")
-        
+
         return "\n".join(lines)
 
 
@@ -397,33 +397,33 @@ class DecisionMaker:
 if __name__ == "__main__":
     # 測試融合策略
     print("Testing FusionStrategy...")
-    
+
     scores = {
         'text_aigc': 0.8,
         'text_intent': 0.6,
         'image_aigc': 0.9
     }
-    
+
     strategy = FusionStrategy()
-    
+
     print(f"Linear: {strategy.linear_fusion(scores):.3f}")
     print(f"Max: {strategy.max_fusion(scores):.3f}")
     print(f"Min: {strategy.min_fusion(scores):.3f}")
     print(f"Avg: {strategy.avg_fusion(scores):.3f}")
     print(f"Voting: {strategy.voting_fusion(scores):.3f}")
-    
+
     # 測試 DecisionMaker
     print("\nTesting DecisionMaker...")
-    
+
     model_results = {
         'text_aigc': {'score': 0.8, 'confidence': 0.9, 'label': 'AIGC'},
         'text_intent': {'score': 0.6, 'confidence': 0.7, 'label': 'Manipulative'},
         'image_aigc': {'score': 0.9, 'confidence': 0.85, 'label': 'AI-generated'}
     }
-    
+
     decision_maker = DecisionMaker(fusion_method='linear')
     decision = decision_maker.make_decision(model_results)
-    
+
     print(f"\nFinal Score: {decision['final_score']:.3f}")
     print(f"Final Label: {decision['final_label']}")
     print(f"Final Confidence: {decision['final_confidence']:.3f}")
