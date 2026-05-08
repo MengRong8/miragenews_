@@ -1,6 +1,6 @@
 /**
- * 简单的 Markdown 文本渲染器
- * 支持常用的 markdown 格式：**粗体**、*斜体*、换行等
+ * 簡單的 Markdown 文本渲染器
+ * 支持常用的 markdown 格式：**粗體**、*斜體*、換行等
  */
 
 interface MarkdownTextProps {
