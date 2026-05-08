@@ -41,7 +41,6 @@ export const DetectFakeNewsResponse = zod.object({
     modelName: zod.string().describe("Name of the model"),
     modelType: zod.string().describe("Type\/role of the model"),
     score: zod.number().describe("Score from 0 to 1 (0=real, 1=fake)"),
-    confidence: zod.number().describe("Confidence of the prediction"),
     label: zod.string().describe("Human-readable label"),
     details: zod.string().describe("Brief explanation of the score"),
   }),
@@ -49,7 +48,6 @@ export const DetectFakeNewsResponse = zod.object({
     modelName: zod.string().describe("Name of the model"),
     modelType: zod.string().describe("Type\/role of the model"),
     score: zod.number().describe("Score from 0 to 1 (0=real, 1=fake)"),
-    confidence: zod.number().describe("Confidence of the prediction"),
     label: zod.string().describe("Human-readable label"),
     details: zod.string().describe("Brief explanation of the score"),
   }),
@@ -57,7 +55,6 @@ export const DetectFakeNewsResponse = zod.object({
     modelName: zod.string().describe("Name of the model"),
     modelType: zod.string().describe("Type\/role of the model"),
     score: zod.number().describe("Score from 0 to 1 (0=real, 1=fake)"),
-    confidence: zod.number().describe("Confidence of the prediction"),
     label: zod.string().describe("Human-readable label"),
     details: zod.string().describe("Brief explanation of the score"),
   }),
@@ -65,7 +62,6 @@ export const DetectFakeNewsResponse = zod.object({
     .number()
     .describe("Final fused score from linear layer (0=real, 1=fake)"),
   finalLabel: zod.string().describe("Final verdict label"),
-  finalConfidence: zod.number().describe("Overall confidence"),
   report: zod.string().describe("LLM-generated analysis report"),
   analyzedAt: zod.date(),
 });

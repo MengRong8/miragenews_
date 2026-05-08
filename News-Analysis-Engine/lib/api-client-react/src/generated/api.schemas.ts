@@ -29,8 +29,6 @@ export interface ModelScore {
   modelType: string;
   /** Score from 0 to 1 (0=real, 1=fake) */
   score: number;
-  /** Confidence of the prediction */
-  confidence: number;
   /** Human-readable label */
   label: string;
   /** Brief explanation of the score */
@@ -49,8 +47,6 @@ export interface DetectionResult {
   finalScore: number;
   /** Final verdict label */
   finalLabel: string;
-  /** Overall confidence */
-  finalConfidence: number;
   /** LLM-generated analysis report */
   report: string;
   analyzedAt: string;

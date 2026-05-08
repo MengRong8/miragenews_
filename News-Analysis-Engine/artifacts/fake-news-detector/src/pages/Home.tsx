@@ -64,7 +64,7 @@ export default function Home() {
           </div>
           
           <h1 className="text-5xl md:text-7xl font-display font-bold text-white tracking-tight">
-            Multimodal<span className="text-primary"> news detector</span>
+            TC - <span className="text-primary">MultiDetectorn</span>
           </h1>
           
           <p className="text-lg md:text-xl text-muted-foreground max-w-2xl mx-auto leading-relaxed">

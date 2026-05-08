@@ -16,6 +16,7 @@ import sys
 import os
 from pathlib import Path
 import base64
+import time
 import io
 import requests
 from urllib.parse import urlsplit, urlunsplit
@@ -187,7 +188,6 @@ class TextAIGCModel:
             
             result = {
                 'score': fake_prob,  # 0=real, 1=fake
-                'confidence': max(fake_prob, real_prob),
                 'label': 'AIGC' if fake_prob > 0.5 else 'Human-written',
                 'probabilities': {
                     'real': real_prob,
@@ -239,11 +239,13 @@ class TextIntentModel:
                 raise FileNotFoundError(f"CB-LLM checkpoint not found: {model_path}")
 
             # 1) 載入 Qwen backbone（與 eval.py 一致）
+            # 使用 device_map="auto" 讓 Unsloth 自動分配模型到 GPU/CPU
             backbone, tokenizer = FastLanguageModel.from_pretrained(
                 model_name=self.model_name,
                 max_seq_length=self.max_seq_length,
                 dtype=torch.bfloat16,
                 load_in_4bit=self.load_in_4bit,
+                device_map="auto",
             )
 
             tokenizer.padding_side = "left"
@@ -338,7 +340,6 @@ class TextIntentModel:
             logger.warning("Text Intent Model not loaded, returning dummy prediction")
             return {
                 'score': 0.3,  # 佔位符分數
-                'confidence': 0.6,
                 'label': 'Neutral',
                 'detected_patterns': []
             }
@@ -378,12 +379,12 @@ class TextIntentModel:
 
             return {
                 'score': float(fake_prob),
-                'confidence': float(abs(fake_prob - 0.5) * 2),
                 'label': 'Manipulative' if fake_prob > self.threshold else 'Neutral',
                 'detected_patterns': [x['name'] for x in top_concepts],
                 'threshold': float(self.threshold),
                 'cbllm_fake_prob': float(fake_prob),
                 'cbllm_concept_probs': [float(v) for v in concept_scores],
+                'cbllm_concept_names': [str(name) for name in self.concept_names],
                 'top_concepts': top_concepts,
             }
 
@@ -400,8 +401,8 @@ class ImageAIGCModel:
     
     def __init__(
         self,
-        encoder_path: str = "checkpoints/image/cbm-encoder.pt",
-        predictor_path: str = "checkpoints/image/cbm-predictor.pt",
+        encoder_path: str = "img_cbm/checkpoints/cbm-encoder.pt",
+        predictor_path: str = "img_cbm/checkpoints/cbm-predictor.pt",
         threshold: float = 0.45
     ):
         """
@@ -420,6 +421,9 @@ class ImageAIGCModel:
             predictor_path = os.path.join(Path(__file__).parent.parent, predictor_path)
         
         self.threshold = threshold
+        self.owlv2_max_candidates = int(os.getenv("OWLV2_MAX_CANDIDATES", "8"))
+        self.owlv2_max_verify_seconds = float(os.getenv("OWLV2_MAX_VERIFY_SECONDS", "45"))
+        self.owlv2_max_text_queries = int(os.getenv("OWLV2_MAX_TEXT_QUERIES", "1"))
         self.loaded = False
 
         # Default placeholders for safer failure handling
@@ -523,6 +527,15 @@ class ImageAIGCModel:
             self.loaded = True
             logger.info(f"Image AIGC Model (CBM) loaded successfully (threshold={threshold})")
             
+            # OWLv2 延遲載入（只在需要時載入以節省記憶體）
+            self.owl_processor = None
+            self.owl_model = None
+            self.yolo_model = None  # YOLO-World v2 延遲載入
+            logger.info("OWLv2 will be loaded on-demand for concept verification")
+            logger.info("OWLv2 verification candidate cap: %d", self.owlv2_max_candidates)
+            logger.info("OWLv2 verification time cap: %.1fs", self.owlv2_max_verify_seconds)
+            logger.info("OWLv2 per-class text query cap: %d", self.owlv2_max_text_queries)
+            
         except Exception as e:
             logger.error(f"Failed to load Image AIGC Model: {e}")
             self.loaded = False
@@ -530,6 +543,9 @@ class ImageAIGCModel:
             self.predictor = None
             self.blip2_processor = None
             self.blip2_vision_model = None
+            self.owl_processor = None
+            self.owl_model = None
+            self.yolo_model = None
     
     def _load_image_from_base64(self, base64_str: str) -> Image.Image:
         """從 Base64 字符串加載圖片"""
@@ -604,12 +620,212 @@ class ImageAIGCModel:
 
         raise RuntimeError(f"Failed to fetch image from URL: {url} ({last_error})")
     
+    def _get_detection_alternatives(self, class_name: str) -> List[str]:
+        """為類別名稱提供 OWLv2 偵測替代詞"""
+        alternatives = {
+            # 人物相關
+            'man': ['male person', 'man'],
+            'woman': ['female person', 'woman'],
+            'boy': ['male child', 'boy'],
+            'girl': ['female child', 'girl'],
+            'human_face': ['face', 'human face'],
+            'human_head': ['head', 'human head'],
+            'human_body': ['person', 'people', 'human body'],
+            'human_arm': ['arm', 'human arm'],
+            'human_hair': ['hair'],
+            'person': ['person', 'people'],
+            
+            # 衣物相關
+            'shirt': ['shirt', 'clothing', 'clothes'],
+            'suit': ['suit', 'formal wear'],
+            'jacket': ['jacket', 'coat'],
+            'coat': ['coat', 'jacket'],
+            'trousers': ['pants', 'trousers'],
+            'jeans': ['jeans', 'pants'],
+            'dress': ['dress'],
+            'skirt': ['skirt'],
+            
+            # 建築相關
+            'building': ['building', 'structure'],
+            'house': ['house', 'building'],
+            'skyscraper': ['skyscraper', 'building'],
+            'window': ['window'],
+            'door': ['door'],
+            'door_handle': ['door handle', 'handle'],
+            
+            # 物品相關
+            'plastic_bag': ['bag', 'plastic bag'],
+            'handbag': ['bag', 'handbag'],
+            'backpack': ['backpack', 'bag'],
+            'car': ['car', 'vehicle'],
+            'microphone': ['microphone', 'mic'],
+            'camera': ['camera'],
+            'tripod': ['tripod'],
+            'tire': ['tire', 'wheel'],
+            'flower': ['flower'],
+            'plant': ['plant'],
+            'tree': ['tree'],
+        }
+        return alternatives.get(class_name, [class_name])
+    
+    def _detect_object_with_owlv2(
+        self,
+        image: Image.Image,
+        class_name: str,
+        score_threshold: float = 0.1
+    ) -> bool:
+        """使用 OWLv2 檢測物件是否在圖片中出現
+        
+        Args:
+            image: PIL Image
+            class_name: 物件類別名稱
+            score_threshold: 偵測信心閾值（OWLv2 建議較低，0.1-0.3）
+        
+        Returns:
+            bool: 是否偵測到該物件
+        """
+        try:
+            # 延遲載入 OWLv2（只在第一次使用時載入）
+            if self.owl_model is None:
+                logger.info("Loading OWLv2 object detection model...")
+                try:
+                    from transformers import Owlv2Processor, Owlv2ForObjectDetection
+                    self.owl_processor = Owlv2Processor.from_pretrained(
+                        "google/owlv2-base-patch16-ensemble"
+                    )
+                    self.owl_model = Owlv2ForObjectDetection.from_pretrained(
+                        "google/owlv2-base-patch16-ensemble"
+                    ).to(self.device)
+                    self.owl_model.eval()
+                    logger.info("OWLv2 loaded successfully")
+                except ImportError:
+                    logger.warning("OWLv2 not available, skipping object detection")
+                    return True  # 如果 OWLv2 不可用，預設為檢測到
+            
+            # 獲取替代詞彙（支援更豐富的文本描述）
+            detection_classes = self._get_detection_alternatives(class_name)
+            
+            # 嘗試所有替代詞，直到找到偵測結果
+            for try_class in detection_classes:
+                # OWLv2 支援文本查詢
+                text_queries = [[try_class], [f"a photo of {try_class}"]]
+
+                for texts in text_queries[: self.owlv2_max_text_queries]:
+                    # 預處理圖片和文本
+                    inputs = self.owl_processor(
+                        text=texts,
+                        images=image,
+                        return_tensors="pt"
+                    ).to(self.device)
+                    
+                    with torch.no_grad():
+                        outputs = self.owl_model(**inputs)
+                    
+                    # 目標圖片尺寸用於縮放框
+                    target_sizes = torch.Tensor([image.size[::-1]]).to(self.device)  # (height, width)
+                    
+                    # 轉換輸出為 [xmin, ymin, xmax, ymax] 格式
+                    if hasattr(self.owl_processor, "post_process_object_detection"):
+                        results = self.owl_processor.post_process_object_detection(
+                            outputs=outputs,
+                            target_sizes=target_sizes,
+                            threshold=score_threshold
+                        )
+                    else:
+                        results = self.owl_processor.post_process_grounded_object_detection(
+                            outputs=outputs,
+                            target_sizes=target_sizes,
+                            threshold=score_threshold
+                        )
+                    
+                    # 如果偵測到物件，返回 True
+                    if len(results) > 0 and len(results[0]["boxes"]) > 0:
+                        boxes = results[0]["boxes"].cpu().numpy()
+                        scores = results[0]["scores"].cpu().numpy()
+                        
+                        # 過濾掉太小的框（寬高至少 32px）
+                        image_width, image_height = image.size
+                        valid_detections = 0
+                        for box, score in zip(boxes, scores):
+                            x_min, y_min, x_max, y_max = box
+                            w, h = x_max - x_min, y_max - y_min
+                            if w >= 32 and h >= 32:
+                                valid_detections += 1
+                        
+                        if valid_detections > 0:
+                            logger.debug(
+                                f"OWLv2 detected {valid_detections} '{try_class}' (score: {scores[0]:.3f})"
+                            )
+                            return True
+            
+            return False
+        
+        except Exception as e:
+            logger.warning(f"OWLv2 detection failed for '{class_name}': {e}")
+            return False
+    
+    # def _detect_object_with_yoloworld(self, image: Image.Image, class_name: str) -> bool:
+    #     """使用 YOLO-World v2 檢測物體是否存在於圖片中"""
+    #     try:
+    #         # 延遲加載 YOLO-World v2
+    #         if self.yolo_model is None:
+    #             logger.info("Loading YOLO-World v2 model...")
+    #             from ultralytics import YOLOWorld
+    #             
+    #             # 使用 YOLO-World v2 Large 模型
+    #             self.yolo_model = YOLOWorld('yolov8l-worldv2.pt')
+    #             self.yolo_model.to(self.device)
+    #             logger.info("YOLO-World v2 loaded successfully")
+    #         
+    #         # 獲取替代詞彙
+    #         detection_classes = self._get_detection_alternatives(class_name)
+    #         
+    #         # 設置檢測的類別
+    #         self.yolo_model.set_classes(detection_classes)
+    #         
+    #         # 執行檢測（conf=0.1 與 OWLv2 一致）
+    #         results = self.yolo_model.predict(
+    #             image,
+    #             conf=0.1,
+    #             verbose=False,
+    #             device=self.device
+    #         )
+    #         
+    #         # 檢查是否有有效檢測結果
+    #         if len(results) > 0 and len(results[0].boxes) > 0:
+    #             boxes = results[0].boxes
+    #             # 過濾掉太小的框（寬高至少 32px）
+    #             valid_detections = 0
+    #             for box in boxes:
+    #                 x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+    #                 w, h = x2 - x1, y2 - y1
+    #                 if w >= 32 and h >= 32:
+    #                     valid_detections += 1
+    #             
+    #             if valid_detections > 0:
+    #                 conf_score = boxes[0].conf.item()
+    #                 logger.debug(
+    #                     f"YOLO-World detected {valid_detections} '{class_name}' (conf: {conf_score:.3f})"
+    #                 )
+    #                 return True
+    #         
+    #         return False
+    #         
+    #     except Exception as e:
+    #         logger.warning(f"YOLO-World detection failed for '{class_name}': {e}")
+    #         return False
+            
+        except Exception as e:
+            logger.warning(f"OWLv2 detection error for '{class_name}': {e}")
+            return True  # 檢測失敗時預設為存在
+    
     def predict(
         self,
         image_base64: Optional[str] = None,
         image_url: Optional[str] = None,
         image_pil: Optional[Image.Image] = None,
-        debug: bool = False
+        debug: bool = False,
+        explainable: bool = True
     ) -> Dict:
         """
         預測圖片是否為 AI 生成
@@ -618,6 +834,8 @@ class ImageAIGCModel:
             image_base64: Base64 編碼的圖片
             image_url: 圖片 URL
             image_pil: PIL Image 對象
+            debug: 是否返回詳細調試信息
+            explainable: 啟用全部 300 概念 OWLv2 驗證（完全可解釋性，需時 ~45-60 秒）
             
         Returns:
             {
@@ -626,8 +844,8 @@ class ImageAIGCModel:
                 'label': str,
                 'threshold': float,
                 'concept_scores': [300 floats],  # 300 維概念分數
-                'top_concepts': [  # 前 top-5 概念
-                    {'name': str, 'score': float, 'rank': int}, ...
+                'top_concepts': [  # OWLv2 驗證的概念
+                    {'name': str, 'score': float, 'rank': int, 'verified': True}, ...
                 ]
             }
         """
@@ -636,7 +854,6 @@ class ImageAIGCModel:
             logger.warning("Image AIGC Model not loaded, returning dummy prediction")
             return {
                 'score': 0.5,  # 中立分數
-                'confidence': 0.0,
                 'label': 'Unknown',
                 'threshold': self.threshold,
                 'error': 'Model not loaded',
@@ -675,7 +892,143 @@ class ImageAIGCModel:
                     concept_probs.append(prob_tensor)
                     concept_scores.append(prob_tensor[0, 0].item())
                 
-                concepts = torch.cat(concept_probs, dim=-1)  # [1, 300]
+                raw_concepts = torch.cat(concept_probs, dim=-1)  # [1, 300]
+                concept_scores_np = np.array(concept_scores)
+                
+                # Step 2.5: Hybrid Verification (混合驗證，平衡準確度與可解釋性)
+                if explainable:
+                    # 先用原始分數做初步預測，決定驗證方向
+                    initial_logits = self.predictor(raw_concepts)
+                    initial_prob = torch.sigmoid(initial_logits[0, 0]).item()
+                    
+                    if initial_prob < 0.45:
+                        # REAL 圖片：驗證低分概念（真實特徵）
+                        verify_direction = "bottom-50"
+                        target_50_indices = np.argsort(concept_scores_np)[:50].tolist()  # 最低 50 個
+                        logger.info("🔍 Explainable mode: Hybrid Verification (Bottom-50 strict + Others weighted)")
+                        logger.info(f"Initial prob: {initial_prob:.4f} < 0.45, verifying low-score concepts (real features)")
+                    else:
+                        # FAKE 圖片：驗證高分概念（AI 特徵）
+                        verify_direction = "top-50"
+                        target_50_indices = np.argsort(-concept_scores_np)[:50].tolist()  # 最高 50 個
+                        logger.info("🔍 Explainable mode: Hybrid Verification (Top-50 strict + Others weighted)")
+                        logger.info(f"Initial prob: {initial_prob:.4f} >= 0.45, verifying high-score concepts (AI features)")
+                    
+                    # 用 OWLv2 驗證目標 50 個概念（YOLO-World 已註解）
+                    verified_indices_owlv2 = set()
+                    # verified_indices_yolo = set()  # YOLO-World 已註解
+                    verified_indices = set()  # 僅使用 OWLv2 檢測結果
+                    unverified_target50_indices = set()
+                    verify_start = time.monotonic()
+                    
+                    # 統計數據
+                    owlv2_count = 0
+                    # yolo_count = 0  # YOLO-World 已註解
+                    # both_count = 0  # YOLO-World 已註解
+                    
+                    # === 階段 1: OWLv2 驗證 ===
+                    logger.info(f"Phase 1: Verifying {verify_direction} concepts with OWLv2...")
+                    for i, idx in enumerate(target_50_indices):
+                        # 時間限制：最多 10 秒
+                        if (time.monotonic() - verify_start) > 10.0:
+                            logger.info(f"OWLv2 verification timeout after {i+1}/50 concepts")
+                            break
+                        
+                        class_name = self.class_names[idx] if idx < len(self.class_names) else f"concept_{idx}"
+                        is_detected_owlv2 = self._detect_object_with_owlv2(image, class_name)
+                        
+                        if is_detected_owlv2:
+                            verified_indices_owlv2.add(idx)
+                            logger.debug(f"✓ OWLv2 #{i+1}: {class_name} (score: {concept_scores[idx]:.4f})")
+                    
+                    owlv2_time = time.monotonic() - verify_start
+                    logger.info(f"OWLv2 phase complete: {len(verified_indices_owlv2)}/{i+1} verified in {owlv2_time:.2f}s")
+                    
+                    # 卸載 OWLv2 釋放顯存
+                    if self.owl_model is not None:
+                        logger.info("Unloading OWLv2 to free GPU memory (~2.5GB)...")
+                        del self.owl_model
+                        del self.owl_processor
+                        self.owl_model = None
+                        self.owl_processor = None
+                        torch.cuda.empty_cache()
+                        logger.info("OWLv2 unloaded successfully")
+                    
+                    # === 階段 2: YOLO-World 驗證（已註解） ===
+                    # yolo_start = time.monotonic()
+                    # remaining_time = 15.0 - (yolo_start - verify_start)
+                    # logger.info(f"Phase 2: Verifying with YOLO-World v2 (remaining time: {remaining_time:.1f}s)...")
+                    # 
+                    # for i, idx in enumerate(target_50_indices):
+                    #     # 使用剩餘時間
+                    #     if (time.monotonic() - yolo_start) > max(5.0, remaining_time):
+                    #         logger.info(f"YOLO-World verification timeout after {i+1}/50 concepts")
+                    #         break
+                    #     
+                    #     class_name = self.class_names[idx] if idx < len(self.class_names) else f"concept_{idx}"
+                    #     is_detected_yolo = self._detect_object_with_yoloworld(image, class_name)
+                    #     
+                    #     if is_detected_yolo:
+                    #         verified_indices_yolo.add(idx)
+                    #         logger.debug(f"✓ YOLO #{i+1}: {class_name} (score: {concept_scores[idx]:.4f})")
+                    # 
+                    # yolo_time = time.monotonic() - yolo_start
+                    # logger.info(f"YOLO-World phase complete: {len(verified_indices_yolo)}/{i+1} verified in {yolo_time:.2f}s")
+                    
+                    # === 合併結果（僅使用 OWLv2） ===
+                    for idx in target_50_indices:
+                        is_detected_owlv2 = idx in verified_indices_owlv2
+                        # is_detected_yolo = idx in verified_indices_yolo  # YOLO-World 已註解
+                        
+                        if is_detected_owlv2:  # 僅檢查 OWLv2
+                            verified_indices.add(idx)
+                            owlv2_count += 1
+                            
+                            # if is_detected_owlv2 and is_detected_yolo:  # YOLO-World 已註解
+                            #     both_count += 1
+                            # elif is_detected_owlv2:
+                            #     owlv2_count += 1
+                            # else:
+                            #     yolo_count += 1
+                        else:
+                            unverified_target50_indices.add(idx)
+                    
+                    elapsed_time = time.monotonic() - verify_start
+                    checked_count = len(target_50_indices)
+                    
+                    # 詳細比較日誌（僅 OWLv2）
+                    logger.info(f"✅ OWLv2 verification complete in {elapsed_time:.2f}s:")
+                    logger.info(f"   • Total verified: {len(verified_indices)}/{checked_count}")
+                    logger.info(f"   • OWLv2 detected: {len(verified_indices_owlv2)} concepts")
+                    # logger.info(f"   • YOLO-World detected: {len(verified_indices_yolo)} concepts")  # YOLO-World 已註解
+                    # logger.info(f"   • Both detected: {both_count} | OWLv2 only: {owlv2_count} | YOLO only: {yolo_count}")  # YOLO-World 已註解
+                    
+                    # 卸載 YOLO-World 釋放顯存（已註解）
+                    # if self.yolo_model is not None:
+                    #     logger.info("Unloading YOLO-World to free GPU memory (~1.5GB)...")
+                    #     del self.yolo_model
+                    #     self.yolo_model = None
+                    #     torch.cuda.empty_cache()
+                    
+                    # 創建過濾後的概念向量
+                    filtered_concepts = raw_concepts.clone()
+                    
+                    # Strategy 1: 目標 50 個驗證通過 → 保留原分數
+                    # (已經是原分數，不需要改動)
+                    
+                    # Strategy 2: 目標 50 個驗證失敗 → 設為中性值 0.5
+                    for idx in unverified_target50_indices:
+                        filtered_concepts[0, idx] = 0.5
+                    
+                    # Strategy 3: 其他 250 個概念 → 保留原分數但降權 70%
+                    other_250_indices = set(range(300)) - set(target_50_indices)
+                    for idx in other_250_indices:
+                        filtered_concepts[0, idx] = raw_concepts[0, idx] * 0.7
+                    
+                    concepts = filtered_concepts
+                    logger.info(f"Applied hybrid filtering: {len(verified_indices)} verified, {len(unverified_target50_indices)} neutralized, {len(other_250_indices)} weighted (70%)")
+                else:
+                    concepts = raw_concepts
                 
                 # Step 3: Predictor 基於 concepts 預測最終分數
                 final_logits = self.predictor(concepts)  # [1, 1]
@@ -687,32 +1040,111 @@ class ImageAIGCModel:
             # 根據閾值判定
             is_fake = fake_prob > self.threshold
             
-            # 找出 top-10 concepts
-            concept_scores_np = np.array(concept_scores)
-            top_indices = np.argsort(-concept_scores_np)[:10]  # 取 top-10
-            top_concepts = [
-                {
-                    'rank': i + 1,
-                    'name': self.class_names[idx] if idx < len(self.class_names) else f"concept_{idx}",
-                    'score': float(concept_scores[idx]),
-                    'index': int(idx)
-                }
-                for i, idx in enumerate(top_indices)
-            ]
+            # 準備 top concepts 顯示
+            top_concepts = []
+            
+            if explainable:
+                # Explainable mode: 根據分數決定顯示方向
+                if fake_prob < 0.45:
+                    # REAL 圖片：顯示低分概念（真實圖片的特徵）
+                    logger.info("Image score < 0.45, showing low-score concepts (real-image features)...")
+                    # 顯示所有目標 50 個概念（不論是否驗證通過）
+                    target_list = sorted(
+                        [(idx, concept_scores[idx]) for idx in target_50_indices],
+                        key=lambda x: x[1]  # 按分數從低到高排序
+                    )
+                    verify_desc = "low-score concepts (real features)"
+                else:
+                    # FAKE 圖片：顯示高分概念（AI 生成的特徵）
+                    logger.info("Image score >= 0.45, showing high-score concepts (AI-generated features)...")
+                    # 顯示所有目標 50 個概念（不論是否驗證通過）
+                    target_list = sorted(
+                        [(idx, concept_scores[idx]) for idx in target_50_indices],
+                        key=lambda x: -x[1]  # 按分數從高到低排序
+                    )
+                    verify_desc = "high-score concepts (AI features)"
+                
+                for rank, (idx, score) in enumerate(target_list[:10], 1):  # 取前 10 個
+                    class_name = self.class_names[idx] if idx < len(self.class_names) else f"concept_{idx}"
+                    is_verified = idx in verified_indices
+                    top_concepts.append({
+                        'rank': rank,
+                        'name': class_name,
+                        'score': float(score),
+                        'index': int(idx),
+                        'verified': is_verified  # 標註是否驗證通過
+                    })
+                
+                logger.info(f"Selected {len(top_concepts)} {verify_desc} ({sum(1 for c in top_concepts if c['verified'])}/{len(top_concepts)} verified)")
+            else:
+                # 原始模式：根據分數決定驗證方向
+                if fake_prob < 0.45:
+                    logger.info("Image score < 0.45, using OWLv2 to verify low-score concepts...")
+                    sorted_indices = np.argsort(concept_scores_np)  # 從低到高
+                    verify_desc = "low-score (real-image features)"
+                else:
+                    logger.info("Image score >= 0.45, using OWLv2 to verify high-score concepts...")
+                    sorted_indices = np.argsort(-concept_scores_np)  # 從高到低
+                    verify_desc = "high-score (AI-generated features)"
+                
+                verified_concepts = []
+                capped_indices = sorted_indices[: self.owlv2_max_candidates]
+                verify_start = time.monotonic()
+
+                # 從指定方向檢查，直到找到 4 個有出現的物件
+                for idx in capped_indices:
+                    if (time.monotonic() - verify_start) > self.owlv2_max_verify_seconds:
+                        logger.info(
+                            "OWLv2 verification stopped by time cap after %.2fs (found %d concepts)",
+                            time.monotonic() - verify_start,
+                            len(verified_concepts),
+                        )
+                        break
+
+                    if len(verified_concepts) >= 4:  # 只要 4 個
+                        break
+
+                    class_name = self.class_names[idx] if idx < len(self.class_names) else f"concept_{idx}"
+                    score = float(concept_scores[idx])
+
+                    # 使用 OWLv2 檢測物件是否真的在圖中
+                    is_detected = self._detect_object_with_owlv2(image, class_name)
+
+                    if is_detected:
+                        verified_concepts.append({
+                            'rank': len(verified_concepts) + 1,
+                            'name': class_name,
+                            'score': score,
+                            'index': int(idx),
+                            'verified': True
+                        })
+                        logger.info(f"✓ Concept #{len(verified_concepts)}: {class_name} (score: {score:.4f})")
+                    else:
+                        logger.debug(f"✗ Skipped: {class_name} (not detected in image)")
+
+                if len(verified_concepts) < 4 and len(capped_indices) < len(sorted_indices):
+                    logger.info(
+                        "OWLv2 verification stopped early after %d candidates (found %d concepts)",
+                        len(capped_indices),
+                        len(verified_concepts),
+                    )
+
+                top_concepts = verified_concepts
+                logger.info(f"Final verified concepts ({verify_desc}): {len(top_concepts)}")
             
             result = {
                 'score': fake_prob,
-                'confidence': abs(fake_prob - 0.5) * 2,  # 距離 0.5 越遠，confidence 越高
                 'label': 'AI-generated' if is_fake else 'Real',
                 'threshold': self.threshold,
                 'probability': fake_prob,
                 'details': f"AI-generated probability: {fake_prob:.4f} (threshold={self.threshold:.2f})",
                 'concept_scores': [float(s) for s in concept_scores],  # 完整 300 維
-                'top_concepts': top_concepts  # Top-10 概念
+                'top_concepts': top_concepts,  # 經過驗證的概念
+                'explainable_mode': explainable
             }
 
             if debug:
-                result['debug'] = {
+                debug_info = {
                     'predictor_logit': float(final_logit),
                     'concept_stats': {
                         'mean': float(concept_scores_np.mean()),
@@ -723,6 +1155,17 @@ class ImageAIGCModel:
                         'num_lt_0_1': int((concept_scores_np < 0.1).sum())
                     }
                 }
+                
+                if explainable:
+                    debug_info['explainability'] = {
+                        'verified_concepts': len(verified_indices),
+                        'filtered_concepts': 300 - len(verified_indices),
+                        'concepts_checked': checked_count,
+                        'verification_time': f"{elapsed_time:.2f}s",
+                        'avg_time_per_concept': f"{elapsed_time / max(checked_count, 1):.3f}s"
+                    }
+                
+                result['debug'] = debug_info
             
             return result
             
@@ -797,7 +1240,8 @@ class ModelInference:
         text: str,
         image_base64: Optional[str] = None,
         image_url: Optional[str] = None,
-        debug_image_aigc: bool = False
+        debug_image_aigc: bool = False,
+        explainable_image: bool = True
     ) -> Dict:
         """
         運行所有模型並返回結果
@@ -806,6 +1250,8 @@ class ModelInference:
             text: 新聞文本
             image_base64: Base64 編碼的圖片（可選）
             image_url: 圖片 URL（可選）
+            debug_image_aigc: 是否返回圖片模型的詳細調試信息
+            explainable_image: 啟用圖片模型的 top-100 selective concept activation
             
         Returns:
             {
@@ -842,7 +1288,8 @@ class ModelInference:
                 results['image_aigc'] = self.image_aigc_model.predict(
                     image_base64=image_base64,
                     image_url=image_url,
-                    debug=debug_image_aigc
+                    debug=debug_image_aigc,
+                    explainable=explainable_image
                 )
             except Exception as e:
                 logger.error(f"Image AIGC prediction failed: {e}")

@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { AlertTriangle, CheckCircle2, ShieldAlert, Clock, Link as LinkIcon, Activity } from 'lucide-react';
 import { cn, formatConfidence, getScoreColorClass, getScoreBgColorClass, getScoreGlowClass } from '@/lib/utils';
 import { ScoreGauge } from './ScoreGauge';
+import { MarkdownText } from './MarkdownText';
 
 // Use any to bypass strict type checking if barrel export isn't perfectly mapped, 
 // but define interface locally for safety based on OpenAPI spec provided.
@@ -10,15 +11,17 @@ interface ModelScore {
   modelName: string;
   modelType: string;
   score: number;
-  confidence: number;
   label: string;
   details: string;
   conceptScores?: number[];
+  cbllm_concept_probs?: number[];
+  cbllm_concept_names?: string[];
   topConcepts?: Array<{
     rank: number;
     name: string;
     score: number;
     index: number;
+    verified?: boolean;
   }>;
 }
 
@@ -31,7 +34,6 @@ interface DetectionResult {
   imageAigcScore: ModelScore;
   finalScore: number;
   finalLabel: string;
-  finalConfidence: number;
   report: string;
   analyzedAt: string;
 }
@@ -55,6 +57,10 @@ const itemVariants = {
 };
 
 export function ResultsDisplay({ result, isLoading }: ResultsDisplayProps) {
+  // Declare all hooks at the top level (React Hooks rules)
+  const [openTextIntent, setOpenTextIntent] = useState(false);
+  const [openImageConcepts, setOpenImageConcepts] = useState(false);
+  
   if (isLoading) {
     return (
       <div className="w-full h-96 flex flex-col items-center justify-center glass-panel rounded-3xl p-8 border border-white/5">
@@ -118,10 +124,13 @@ export function ResultsDisplay({ result, isLoading }: ResultsDisplayProps) {
           </div>
         </div>
         
-        <div className="flex flex-col items-end z-10 text-right">
-          <div className="text-sm text-white/60 mb-1">Confidence Score</div>
-          <div className="text-3xl font-mono text-white">
-            {formatConfidence(result.finalConfidence)}
+        <div className="flex flex-col items-end z-10 text-right gap-4">
+          {/* Primary: Fake Probability Score */}
+          <div>
+            <div className="text-sm text-white/60 mb-1">Fake Probability</div>
+            <div className="text-4xl font-mono font-bold text-white">
+              {formatConfidence(result.finalScore)}
+            </div>
           </div>
         </div>
       </motion.div>
@@ -149,9 +158,11 @@ export function ResultsDisplay({ result, isLoading }: ResultsDisplayProps) {
                 <div>
                   <h3 className="font-display font-semibold text-lg text-white">{model.title}</h3>
                   <p className="text-xs text-muted-foreground">{model.desc}</p>
-                  <p className="text-xs text-white/70 mt-1">
-                    {isNA ? 'Probability: N/A' : `Probability: ${displayScore.toFixed(4)}`}
-                  </p>
+                  <div className="mt-2 space-y-0.5">
+                    <p className="text-xs text-white/90 font-semibold">
+                      {isNA ? 'Score: N/A' : `Score: ${displayScore.toFixed(4)}`}
+                    </p>
+                  </div>
                 </div>
                 <div className={cn("px-2.5 py-1 rounded-md text-xs font-bold uppercase tracking-wider bg-black/50 border border-white/5", getScoreColorClass(displayScore))}>
                   {isNA ? 'N/A' : scoreData.label}
@@ -165,40 +176,131 @@ export function ResultsDisplay({ result, isLoading }: ResultsDisplayProps) {
                   className={isNA ? 'opacity-30 grayscale' : ''} 
                 />
               </div>
-
-              <div className="mt-4 p-3 rounded-xl bg-black/30 border border-white/5">
-                <p className="text-sm text-white/80 leading-relaxed">
-                  {isNA ? 'No data provided for this modality.' : scoreData.details}
-                </p>
-              </div>
             </motion.div>
           );
         })}
       </div>
 
-      {/* IMAGE AIGC CONCEPT EXPLANATION */}
-      {/* IMAGE AIGC CONCEPT EXPLANATION (Collapsible) */}
-      {result.imageAigcScore && result.imageAigcScore.topConcepts && result.imageAigcScore.topConcepts.length > 0 && (
-        (() => {
-          const [open, setOpen] = useState(false);
-          const showTopConcepts = result.imageAigcScore.score >= 0.45;
-          const topConcepts = result.imageAigcScore.topConcepts.slice(0, 4);
+      {/* TEXT INTENT CONCEPT EXPLANATION (Collapsible) */}
+      {result.textIntentScore && result.textIntentScore.cbllm_concept_probs && result.textIntentScore.cbllm_concept_probs.length > 0 && ((() => {
+          const intentScores = result.textIntentScore.cbllm_concept_probs ?? [];
+          const intentNames = result.textIntentScore.cbllm_concept_names ?? [];
+          const formatIntentName = (name: string) => name.replace(/^new_/, '');
+          const wrapEveryTwoChars = (name: string) => {
+            const cleaned = formatIntentName(name);
+            const chunks = cleaned.match(/.{1,2}/g);
+            return (chunks ?? [cleaned]).join('\n');
+          };
+          const rankedConcepts = intentScores
+            .map((score, index) => ({
+              index,
+              score,
+              name: formatIntentName(intentNames[index] ?? `concept_${index + 1}`),
+              wrappedName: wrapEveryTwoChars(intentNames[index] ?? `concept_${index + 1}`),
+            }))
+            .sort((a, b) => b.score - a.score);
+          const maxIntentScore = Math.max(...rankedConcepts.map((c) => c.score), 1e-6);
+
           return (
             <motion.div variants={itemVariants} className="glass-panel rounded-3xl p-6 md:p-8 border border-white/5">
               <button
                 className="flex items-center gap-2 w-full text-left font-display font-semibold text-xl text-white mb-6 focus:outline-none"
-                onClick={() => setOpen((v) => !v)}
-                aria-expanded={open}
+                onClick={() => setOpenTextIntent((v) => !v)}
+                aria-expanded={openTextIntent}
+              >
+                <Activity className="w-5 h-5 text-primary" />
+                Text Intent Concept Breakdown
+                <span className="ml-auto text-base text-primary">{openTextIntent ? '▲' : '▼'}</span>
+              </button>
+
+              {openTextIntent && (
+                <div className="space-y-4">
+                  <div>
+                    <h4 className="text-sm font-semibold text-white/80 mb-3">15-Dimensional Intent Concept Distribution (High to Low)</h4>
+                    <div className="p-4 rounded-lg bg-black/40 border border-white/5">
+                      <div className="text-xs text-white/60 mb-2">
+                        Sorted by concept score. Lower overall values indicate weaker intent signals.
+                      </div>
+                      <div className="overflow-x-auto pb-2">
+                        <div
+                          className="grid gap-1 min-w-[720px]"
+                          style={{ gridTemplateColumns: `repeat(${rankedConcepts.length}, minmax(44px, 1fr))` }}
+                        >
+                          {rankedConcepts.map((concept, i) => (
+                            <div key={`${concept.name}-${concept.index}`} className="flex flex-col items-center">
+                              {(() => {
+                                const normalized = concept.score / maxIntentScore;
+                                const visualHeight = 10 + Math.pow(normalized, 0.5) * 90;
+                                return (
+                                  <>
+                              <div className="text-[10px] text-white/70 mb-1">{(concept.score * 100).toFixed(2)}%</div>
+                              <div className="w-full h-28 flex items-end">
+                                <div
+                                  className="w-full bg-gradient-to-t from-primary/50 to-primary rounded-t-sm hover:from-primary hover:to-accent transition-all"
+                                  style={{ height: `${Math.min(100, visualHeight)}%` }}
+                                  title={`#${i + 1} ${concept.name}: ${(concept.score * 100).toFixed(2)}%`}
+                                />
+                              </div>
+                              <div className="text-[10px] text-primary mt-1">#{i + 1}</div>
+                              <div className="text-[10px] text-white/75 leading-tight text-center whitespace-pre-line break-keep min-h-[2.8rem] mt-1">
+                                {concept.wrappedName}
+                              </div>
+                                  </>
+                                );
+                              })()}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="mt-3 text-right text-xs text-white/60">
+                        <div>Min: {(Math.min(...intentScores) * 100).toFixed(2)}%</div>
+                        <div>Avg: {((intentScores.reduce((a: number, b: number) => a + b, 0) / Math.max(1, intentScores.length)) * 100).toFixed(2)}%</div>
+                        <div>Max: {(Math.max(...intentScores) * 100).toFixed(2)}%</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </motion.div>
+          );
+        })())
+      }
+
+      {/* IMAGE AIGC CONCEPT EXPLANATION */}
+      {/* IMAGE AIGC CONCEPT EXPLANATION (Collapsible) */}
+      {/* Show when topConcepts are available (both low and high score scenarios) */}
+      {result.imageAigcScore && result.imageAigcScore.topConcepts && result.imageAigcScore.topConcepts.length > 0 && ((() => {
+          // 根據分數判斷是低分還是高分情境
+          const isLowScore = result.imageAigcScore.score < 0.45;
+          const scoreDesc = isLowScore ? 'Low-Score Features' : 'High-Score Features';
+          const featureDesc = isLowScore 
+            ? 'These are the lowest-scoring concepts detected by CBM, representing features more typical of real images.'
+            : 'These are the highest-scoring concepts detected by CBM, representing features more typical of AI-generated images.';
+          // 檢查是否有 verified 字段（不論 true 或 false）
+          const hasOwlv2Verification = result.imageAigcScore.topConcepts[0]?.verified !== undefined;
+          // 只顯示驗證通過（verified: true）的概念
+          const topConcepts = result.imageAigcScore.topConcepts.filter(c => c.verified === true).slice(0, 10);
+          return (
+            <motion.div variants={itemVariants} className="glass-panel rounded-3xl p-6 md:p-8 border border-white/5">
+              <button
+                className="flex items-center gap-2 w-full text-left font-display font-semibold text-xl text-white mb-6 focus:outline-none"
+                onClick={() => setOpenImageConcepts((v) => !v)}
+                aria-expanded={openImageConcepts}
               >
                 <Activity className="w-5 h-5 text-primary" />
                 Image AIGC Concept Breakdown
-                <span className="ml-auto text-base text-primary">{open ? '▲' : '▼'}</span>
+                <span className="ml-auto text-base text-primary">{openImageConcepts ? '▲' : '▼'}</span>
               </button>
-              {open && (
+              {openImageConcepts && (
                 <div className="space-y-4">
-                  {showTopConcepts && (
+                  {hasOwlv2Verification && (
                     <div>
-                      <h4 className="text-sm font-semibold text-white/80 mb-3">Top 4 Contributing Concepts</h4>
+                      <h4 className="text-sm font-semibold text-white/80 mb-3">
+                        {scoreDesc}
+                      </h4>
+                      <div className="text-xs text-white/60 mb-3">
+                        {featureDesc}
+                      </div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         {topConcepts.map((concept) => (
                           <div 
@@ -221,47 +323,12 @@ export function ResultsDisplay({ result, isLoading }: ResultsDisplayProps) {
                       </div>
                     </div>
                   )}
-                  {result.imageAigcScore?.conceptScores && result.imageAigcScore.conceptScores.length > 0 && (
-                    <div>
-                      <h4 className="text-sm font-semibold text-white/80 mb-3">300-Dimensional Concept Space Distribution</h4>
-                      <div className="p-4 rounded-lg bg-black/40 border border-white/5">
-                        <div className="flex items-center gap-4 mb-3">
-                          <div className="flex-1">
-                            <div className="text-xs text-white/60 mb-1">Score Distribution</div>
-                            <div className="flex items-end gap-0.5 h-10">
-                              {Array.from({ length: 50 }).map((_, i) => {
-                                const bucket = Math.floor(i * (result.imageAigcScore.conceptScores?.length ?? 300) / 50);
-                                const avg = (result.imageAigcScore.conceptScores?.slice(bucket, bucket + Math.ceil(300 / 50)) ?? [])
-                                  .reduce((a: number, b: number) => a + b, 0) / Math.max(1, Math.ceil(300 / 50));
-                                return (
-                                  <div
-                                    key={i}
-                                    className="flex-1 bg-gradient-to-t from-primary/50 to-primary rounded-t-sm hover:from-primary to-accent transition-all"
-                                    style={{ height: `${Math.max(4, avg * 100)}%` }}
-                                    title={`Bin ${i}: avg ${(avg * 100).toFixed(1)}%`}
-                                  />
-                                );
-                              })}
-                            </div>
-                          </div>
-                          <div className="text-right text-xs text-white/60">
-                            <div>Min: {(Math.min(...(result.imageAigcScore.conceptScores ?? [0])) * 100).toFixed(2)}%</div>
-                            <div>Avg: {((result.imageAigcScore.conceptScores?.reduce((a: number, b: number) => a + b, 0) ?? 0) / (result.imageAigcScore.conceptScores?.length ?? 1) * 100).toFixed(2)}%</div>
-                            <div>Max: {(Math.max(...(result.imageAigcScore.conceptScores ?? [0])) * 100).toFixed(2)}%</div>
-                          </div>
-                        </div>
-                        <p className="text-xs text-white/60">
-                          The model evaluated {result.imageAigcScore.conceptScores.length} visual concepts to compute the final AI-generated probability.
-                        </p>
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
             </motion.div>
           );
-        })()
-      )}
+        })())
+      }
 
       {/* LLM REPORT */}
       <motion.div variants={itemVariants} className="glass-panel rounded-3xl p-6 md:p-8 border border-white/5">
@@ -270,9 +337,10 @@ export function ResultsDisplay({ result, isLoading }: ResultsDisplayProps) {
           Deep Analysis Report
         </h3>
         <div className="prose prose-invert max-w-none">
-          <div className="p-6 rounded-2xl bg-black/40 border border-white/5 text-white/90 leading-relaxed font-sans text-sm md:text-base whitespace-pre-wrap">
-            {result.report}
-          </div>
+          <MarkdownText 
+            content={result.report}
+            className="p-6 rounded-2xl bg-black/40 border border-white/5 text-white/90 leading-relaxed font-sans text-sm md:text-base"
+          />
         </div>
       </motion.div>
 
